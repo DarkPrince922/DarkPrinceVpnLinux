@@ -32,7 +32,7 @@
       "endpoints": [
         "https://dprince.online/updates/{{target}}-{{arch}}.json"
       ],
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDY3ODcxMTAzMUE0OENBMDUKUldRRnlrZ2FBeEdIWjYyRkQzb2w5S3pXOGhrMHdyaDRkWE1iRUxMTVJ3MWRqdDBCZzBUYnZKMDEK"
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZFMjVEOEU5ODc4MkREMDYKUldRRzNZS0g2ZGdsYmx3Mjl3R3BGU2dISE45TWJOVk40aUVzeHRJOWVJdGhKcDBVbWhCbU8ySkMK"
     }
   },
   "bundle": {
