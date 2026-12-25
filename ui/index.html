@@ -5,10 +5,7 @@
     <meta charset="utf-8">
     <title>DPrince</title>
     <link rel="stylesheet" href="app.css">
-    <script>
-        // до первой отрисовки, иначе светлая тема мигает тёмным
-        document.documentElement.dataset.theme = localStorage.getItem("dp_theme") || "night";
-    </script>
+    <script src="appearance.js"></script>
 </head>
 
 <body data-tab="home">
@@ -20,7 +17,7 @@
         <symbol id="i-home" viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v8.500a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z"/></symbol>
         <symbol id="i-cart" viewBox="0 0 24 24"><path d="M3 4h2.500l2.200 10.500h10.300l2-7.500H7"/><circle cx="9.500" cy="19" r="1.300"/><circle cx="17" cy="19" r="1.300"/></symbol>
         <symbol id="i-wallet" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="13" rx="3"/><path d="M3 10h18"/><path d="M15.500 14.500h2"/></symbol>
-        <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.200"/><path d="M12 2.800v3M12 18.200v3M2.800 12h3M18.200 12h3M5.500 5.500l2.100 2.100M16.400 16.400l2.100 2.100M5.500 18.500l2.100-2.100M16.400 7.600l2.100-2.100"/></symbol>
+        <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.3"/><path d="M10 2h4l.6 2.4 2 .9 2.2-1.2 2.4 3.2-1.6 1.9.4 2.1 2 1.2-1 3.9-2.5.1-1.5 1.6-.1 2.4-3.9 1.2-1.4-2-2-.5-2.1 1.2-2.9-2.8 1.1-2.1-.7-2.1-2.6-.9.4-4 2.4-.5 1.4-1.8-.4-2.4L10 2Z"/></symbol>
         <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></symbol>
         <symbol id="i-speed" viewBox="0 0 24 24"><path d="M4.500 17a8.500 8.500 0 1 1 15 0"/><path d="M12 14l4-4.500"/></symbol>
         <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.400-5.700"/><path d="M20 4v5h-5"/></symbol>
@@ -33,18 +30,26 @@
         <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.500l4.500 4.500L19 7.500"/></symbol>
     </svg>
 
-    <div class="blobs" aria-hidden="true">
-        <div class="blob a"></div>
-        <div class="blob b"></div>
-        <div class="blob c"></div>
-    </div>
-
     <header class="titlebar" data-tauri-drag-region>
-        <!-- Знак слева, по центру — капсула состояния: куда подключены и
-             сколько на связи, а без подключения — «Не подключено». -->
-        <img class="mark" src="mark.png" alt="DarkPrince VPN" data-tauri-drag-region>
-        <span class="head-conn hidden" id="headConn" data-tauri-drag-region></span>
-        <span class="head-idle" id="headIdle" data-tauri-drag-region>Не подключено</span>
+        <svg class="brand-mark" viewBox="0 0 35 41" fill="currentColor" aria-hidden="true">
+            <path d="M7 0 33 16v10L5 41l-4-3V15L8 10l10 6v7l-6 4v-8l-5-3v17l20-11v-3L7 7zM19 35l6-3.4v6L19 41z"/>
+        </svg>
+        <span class="brand-name" data-tauri-drag-region>DarkPrince <span>VPN</span></span>
+        <span class="spacer" data-tauri-drag-region></span>
+        <nav class="dock" id="dock" aria-label="Разделы">
+            <button data-go="home" class="active" title="Главная" aria-label="Главная"><svg class="ic" viewBox="0 0 24 24"><use href="#i-home"/></svg></button>
+            <button data-go="plans" class="account-only" title="Тарифы" aria-label="Тарифы"><svg class="ic" viewBox="0 0 24 24"><use href="#i-cart"/></svg></button>
+            <button data-go="balance" class="account-only" title="Баланс" aria-label="Баланс"><svg class="ic" viewBox="0 0 24 24"><use href="#i-wallet"/></svg></button>
+            <button data-go="more" title="Настройки и темы" aria-label="Настройки и темы"><svg class="ic" viewBox="0 0 24 24"><use href="#i-gear"/></svg></button>
+        </nav>
+        <button class="winbtn" id="layoutToggle" title="Компактный вид" aria-label="Компактный вид">
+            <svg class="ic" viewBox="0 0 24 24">
+                <rect x="2.5" y="4" width="19" height="16" rx="2.5"/>
+                <path d="M10 4v16"/>
+                <path class="collapse" d="m16.5 9-3 3 3 3"/>
+                <path class="expand" d="m14 9 3 3-3 3"/>
+            </svg>
+        </button>
         <button class="winbtn" id="minimize" title="Свернуть">
             <svg width="11" height="11" viewBox="0 0 11 11"><path d="M0 5.5h11" stroke="currentColor" stroke-width="1.2" /></svg>
         </button>
@@ -60,6 +65,7 @@
         <section id="auth" class="hidden">
             <img class="logo" src="logo.png" alt="">
             <div class="wordmark">DARKPRINCE</div>
+            <div class="winter-scene" aria-hidden="true"></div>
             <h1 id="authTitle">Вход</h1>
 
             <div id="authMessage" class="msg hidden"></div>
@@ -97,63 +103,147 @@
         <!-- ================= ПОСЛЕ ВХОДА ================= -->
         <section id="home" class="hidden">
 
-          <!-- ===== Главная: лента, как на телефоне ===== -->
-          <div class="tab active" data-tab="home">
-            <div class="hero">
-                <button class="power" id="power" title="Подключиться">
-                    <svg class="ic off" viewBox="0 0 24 24"><use href="#i-power"/></svg><svg class="ic on" viewBox="0 0 24 24"><use href="#i-shield-ok"/></svg>
-                    <i class="arc" aria-hidden="true"></i>
-                </button>
-                <div class="status">
-                    <h2 id="stateTitle">Не защищено</h2>
-                    <p id="stateText">Нажмите, чтобы подключиться</p>
+          <div class="tab dashboard active" data-tab="home">
+            <aside class="servers" aria-label="Выбор сервера">
+                <label class="search">
+                    <svg class="ic" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></svg>
+                    <input id="serverSearch" type="search" placeholder="Поиск страны или города" aria-label="Поиск сервера" autocomplete="off" spellcheck="false">
+                </label>
+                <div class="list-head">
+                    <h2>Серверы <span id="serversTitle"></span></h2>
+                    <button id="sortServers" title="Сортировать по задержке" aria-label="Сортировать по задержке" aria-pressed="false">
+                        <svg class="ic" viewBox="0 0 24 24"><path d="M3 6h18M3 12h12M3 18h6"/></svg>
+                    </button>
+                    <button id="pingButton" title="Измерить задержку" aria-label="Измерить задержку">
+                        <svg class="ic" viewBox="0 0 24 24"><use href="#i-speed"/></svg>
+                    </button>
+                    <button id="refreshServers" title="Обновить подписку" aria-label="Обновить подписку">
+                        <svg class="ic" viewBox="0 0 24 24"><use href="#i-refresh"/></svg>
+                    </button>
                 </div>
-            </div>
+                <p class="hint" id="serverEmpty">Загружаю подписку…</p>
+                <div class="hidden" id="serverList"></div>
+            </aside>
 
-            <button class="card sub-card" id="subscriptionCard">
-                <span class="tile"><svg class="ic" viewBox="0 0 24 24"><use href="#i-shield"/></svg></span>
-                <span class="grow">
+            <section class="connection" aria-label="Подключение">
+                <div class="landscape" aria-hidden="true">
+                    <svg viewBox="0 0 480 196" preserveAspectRatio="xMidYMid slice" focusable="false">
+                        <defs>
+                            <linearGradient id="sky" x2="0" y2="1">
+                                <stop stop-color="var(--zenith)"/><stop offset="0.74" stop-color="var(--horizon)"/>
+                            </linearGradient>
+                            <linearGradient id="lake" x2="0" y2="1">
+                                <stop stop-color="var(--water)"/><stop offset="1" stop-color="var(--ridge)"/>
+                            </linearGradient>
+                            <path id="pine" d="M0 0-3 10-1 9-5 17-2 16-7 25-3 23-8 32-4 30-10 41-1 39-1 44H1V39L10 41 4 30 8 32 3 23 7 25 2 16 5 17 1 9 3 10Z"/>
+                            <g id="grove">
+                                <use href="#pine" transform="translate(0 11) scale(.8)"/>
+                                <use href="#pine" transform="translate(6 18) scale(.63)"/>
+                                <use href="#pine" transform="translate(13 3) scale(.98)"/>
+                                <use href="#pine" transform="translate(20 14) scale(.7)"/>
+                                <use href="#pine" transform="translate(26 8) scale(.84)"/>
+                                <use href="#pine" transform="translate(35 17) scale(.65)"/>
+                                <use href="#pine" transform="translate(41 12) scale(.78)"/>
+                                <use href="#pine" transform="translate(49 21) scale(.57)"/>
+                            </g>
+                            <g id="woods">
+                                <use href="#grove"/><use href="#grove" transform="translate(92 6) scale(-.84 .86)"/>
+                                <use href="#grove" transform="translate(95 -9) scale(1.2)"/>
+                                <use href="#grove" transform="translate(156 9) scale(.8)"/>
+                            </g>
+                            <pattern id="stars" width="147" height="73" patternUnits="userSpaceOnUse">
+                                <path fill="var(--stars)" d="m18 27 1-3 1 3 3 1-3 1-1 3-1-3-3-1Z"/>
+                                <path stroke="var(--stars)" stroke-linecap="round" stroke-width="1.5" d="M9 49h.1M35 64h.1M52 33h.1M63 14h.1M82 42h.1M125 54h.1M124 19h.1M101 8h.1M138 28h.1"/>
+                            </pattern>
+                        </defs>
+                        <path fill="url(#sky)" d="M0 0h480v196H0z"/>
+                        <path fill="url(#stars)" opacity=".8" d="M0 0h480v99H0z"/>
+                        <circle cx="318" cy="61" r="44" fill="var(--moon)" opacity=".07"/>
+                        <circle cx="318" cy="61" r="32" fill="var(--moon)"/>
+                        <path fill="var(--snow)" opacity=".4" d="M0 52l58-4 66 5-49 1ZM91 62l118 1-78 2ZM288 76l94-4 91 2-59 2ZM367 42l79-4 34 3Z"/>
+                        <path fill="var(--far)" d="M0 95 59 58 100 79 124 72 176 98 264 65 299 83 332 86 374 56 407 67 453 43 480 60V196H0Z"/>
+                        <path fill="var(--rock)" d="M0 93 98 54 144 87 160 80 175 67 189 61 214 35 227 50 235 48 262 82 275 81 302 101 334 117 360 94 418 53 480 77V196H0Z"/>
+                        <path fill="var(--snow)" d="M214 35 189 61 175 67 160 80 146 99 178 79 171 91 204 62 201 74 214 54 222 62 230 74 239 70 256 87 235 48 227 50ZM98 54 63 77 91 66 87 73 97 63 117 77 110 64ZM418 53 375 84 407 68 403 77 417 63 437 74Z"/>
+                        <path fill="var(--shade)" d="M214 35 227 50 235 48 262 82 275 81 302 101 342 118 278 118 256 101 273 105 250 83 232 58 228 66ZM199 84l11-12-6 28-45 18Z"/>
+                        <path fill="var(--ridge)" d="M0 80 41 65 114 108 142 101 182 117 213 99 222 101 267 128 310 117 333 97 377 111 449 66 480 74V196H0Z"/>
+                        <path fill="var(--mid)" d="M0 83 74 109 118 115 207 145 252 137 316 144 426 92 481 80V196H0Z"/>
+                        <path fill="url(#lake)" d="M61 151 359 149 480 146V196H0Z"/>
+                        <path fill="var(--moon)" opacity=".55" d="m227 152 114-1 22 2Zm27 5 76-1 29 1Zm24 5 47-2 23 2Zm-13 6 69-2 7 2Zm8 9 43-3 21 3Z"/>
+                        <g fill="var(--mid)">
+                            <use href="#woods" transform="translate(106 138) scale(.38 .3)"/>
+                            <use href="#woods" transform="translate(363 136) scale(-.47 .3)"/>
+                        </g>
+                        <g fill="var(--near)">
+                            <path d="M0 125 82 133 137 154 209 162 55 172 0 177ZM480 117 395 141 357 156 305 161 480 164Z"/>
+                            <use href="#woods" transform="translate(59 109) matrix(.67 .15 0 .58 0 0)"/>
+                            <use href="#woods" transform="translate(461 91) matrix(-.72 .21 0 .85 0 0)"/>
+                        </g>
+                        <g fill="var(--forest)">
+                            <path d="M0 132 112 163 203 186 293 196H0ZM480 128 412 153 373 166 293 196H480Z"/>
+                            <use href="#woods" transform="translate(0 91) matrix(.98 .27 0 1.23 0 0)"/>
+                            <use href="#woods" transform="translate(477 82) matrix(-.9 .32 0 1.4 0 0)"/>
+                            <use href="#pine" transform="translate(23 65) scale(2.2)"/>
+                            <use href="#pine" transform="translate(44 96) scale(1.6)"/>
+                            <use href="#pine" transform="translate(453 77) scale(2)"/>
+                        </g>
+                    </svg>
+                </div>
+                <div class="details">
+                    <div class="connect-row">
+                        <div class="status" role="status">
+                            <h2 id="stateTitle">Отключено</h2>
+                            <p id="stateText" class="ellipsis">Выберите сервер</p>
+                        </div>
+                        <span id="headConn" class="hidden"></span>
+                        <button id="power" class="primary" disabled>
+                            <svg class="ic" viewBox="0 0 24 24"><use href="#i-power"/></svg>
+                            <span id="powerLabel">Подключить</span>
+                        </button>
+                    </div>
+                    <div class="notices">
+                        <div id="serviceBanner" class="msg warn hidden"></div>
+                        <div id="homeMessage" class="msg hidden" role="status"></div>
+                        <div class="card hidden" id="guestAccessCard">
+                            <div class="row">
+                                <div class="grow">
+                                    <b>Гостевой доступ</b>
+                                    <div class="tiny muted" id="guestAccessText"></div>
+                                </div>
+                                <button class="small" id="guestAccountLogin">Войти</button>
+                            </div>
+                        </div>
+                    </div>
+                    <dl class="stats">
+                        <div><dt>Время</dt><dd id="elapsed">00:00:00</dd></div>
+                        <div><dt>Получено</dt><dd id="received">—</dd></div>
+                        <div><dt>Отправлено</dt><dd id="sent">—</dd></div>
+                    </dl>
+                    <div class="mode-row">
+                        <span>Режим</span>
+                        <div id="modes" role="group" aria-label="Режим подключения" aria-describedby="modeHint">
+                            <button data-mode="proxy" aria-pressed="true">Прокси</button>
+                            <button data-mode="tun" aria-pressed="false">Весь трафик</button>
+                        </div>
+                    </div>
+                    <p class="hint" id="modeHint"></p>
+                    <div class="latency"><span>Задержка</span><button id="latencyValue" title="Измерить задержку">Измерить</button></div>
+                </div>
+            </section>
+
+            <button class="subscription" id="subscriptionCard">
+                <svg class="ic" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M2 10h20M6 15h4"/></svg>
+                <span class="plan-details">
                     <b class="ellipsis" id="planName">Подписка</b>
                     <span class="ellipsis" id="planState">Срок неизвестен</span>
                 </span>
                 <span class="chip hidden" id="days"></span>
-                <svg class="ic chev hidden" id="subMany" viewBox="0 0 24 24"><use href="#i-chev"/></svg>
                 <span class="traffic hidden" id="trafficRow">
-                    <span class="line"><span>Трафик</span><span id="traffic"></span></span>
+                    <span id="traffic"></span>
                     <span class="bar" id="trafficBar"><i style="width:0"></i></span>
                 </span>
+                <span id="savedTime" class="ellipsis"></span>
+                <svg class="ic hidden" id="subMany" viewBox="0 0 24 24"><use href="#i-chev"/></svg>
             </button>
-
-            <div id="serviceBanner" class="msg warn hidden"></div>
-            <div id="homeMessage" class="msg hidden"></div>
-
-            <div class="card hidden" id="guestAccessCard">
-                <div class="row">
-                    <div class="grow">
-                        <b>Гостевой доступ</b>
-                        <div class="tiny muted" id="guestAccessText"></div>
-                    </div>
-                    <button class="small" id="guestAccountLogin">Войти</button>
-                </div>
-            </div>
-
-            <div class="segmented" id="modes">
-                <button data-mode="proxy" aria-selected="true">Прокси</button>
-                <button data-mode="tun" aria-selected="false">Весь трафик</button>
-            </div>
-            <p class="hint" id="modeHint"></p>
-
-            <div class="list-head">
-                <span id="serversTitle">СЕРВЕРЫ</span>
-                <button class="chip-btn" id="pingButton" title="Замерить задержку до серверов">
-                    <svg class="ic" viewBox="0 0 24 24"><use href="#i-speed"/></svg><span>Пинг</span>
-                </button>
-                <button class="chip-btn" id="refreshServers" title="Обновить список серверов">
-                    <svg class="ic" viewBox="0 0 24 24"><use href="#i-refresh"/></svg><span>Обновить</span>
-                </button>
-            </div>
-            <p class="hint" id="serverEmpty">Загружаю подписку…</p>
-            <div class="glass-list hidden" id="serverList"></div>
           </div>
 
           <!-- ===== Тарифы ===== -->
@@ -196,7 +286,7 @@
           <!-- ===== Ещё ===== -->
           <div class="tab" data-tab="more">
             <div class="page-head">
-                <h2>Ещё</h2>
+                <h2>Настройки</h2>
                 <p>Аккаунт, оформление и запуск</p>
             </div>
             <div id="moreMessage" class="msg hidden"></div>
@@ -262,14 +352,6 @@
           </div>
         </section>
     </main>
-
-    <!-- ================= НИЖНИЙ ОСТРОВ ================= -->
-    <nav class="dock" id="dock" aria-label="Разделы">
-        <button data-go="home" class="active"><svg class="ic" viewBox="0 0 24 24"><use href="#i-home"/></svg><span>Главная</span></button>
-        <button data-go="plans" class="account-only"><svg class="ic" viewBox="0 0 24 24"><use href="#i-cart"/></svg><span>Тарифы</span></button>
-        <button data-go="balance" class="account-only"><svg class="ic" viewBox="0 0 24 24"><use href="#i-wallet"/></svg><span>Баланс</span></button>
-        <button data-go="more"><svg class="ic" viewBox="0 0 24 24"><use href="#i-gear"/></svg><span>Ещё</span></button>
-    </nav>
 
     <!-- ================= ГОСТЕВОЙ ДОСТУП ================= -->
     <div class="sheet hidden" id="guestSheet">

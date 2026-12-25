@@ -7,12 +7,18 @@ const win = window.__TAURI__.window.getCurrentWindow();
 const state = {
     servers: [],
     selected: 0,
+    revision: null,
+    serverUrl: null,
+    activeServer: null,
+    loadId: 0,
+    loadingServers: false,
     tun: localStorage.getItem("dp_tun") === "1",
     subscription: null,
     subscriptions: [],
     subIndex: 0,
     pings: [],
     pinging: false,
+    sortByPing: false,
     balanceKopeks: null,
     busy: false,
     connected: false,
@@ -32,6 +38,45 @@ const money = (kopeks) =>
 
 // Свернуть — обычное сворачивание: кнопка остаётся на панели задач внизу,
 // значок — в трее. Приложение никуда не девается.
+// Оба режима используют одно окно и одно состояние подключения.
+// За фактический вид отвечает ширина окна, в том числе при ручном изменении.
+function initLayout() {
+    const compact = window.matchMedia("(max-width: 649px)");
+    const button = $("#layoutToggle");
+    function describe() {
+        const label = compact.matches ? "Развернуть в две панели" : "Компактный вид";
+        button.title = label;
+        button.setAttribute("aria-label", label);
+    }
+
+    async function resize(small) {
+        button.disabled = true;
+        try {
+            const { LogicalSize } = window.__TAURI__.dpi;
+            if (await win.isMaximized()) await win.unmaximize();
+            const width = small ? 392 : 768;
+            const height = small ? 648 : 620;
+            await win.setSize(new LogicalSize(
+                Math.min(width, window.screen.availWidth || width),
+                Math.min(height, window.screen.availHeight || height)
+            ));
+        } catch (error) {
+            console.error("Не удалось изменить размер окна", error);
+            button.title = "Не удалось изменить размер. Потяните за край окна.";
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    describe();
+    compact.addEventListener("change", () => {
+        describe();
+        localStorage.setItem("dp_layout", compact.matches ? "compact" : "wide");
+    });
+    button.addEventListener("click", () => resize(!compact.matches));
+    if (localStorage.getItem("dp_layout") === "compact" && !compact.matches) void resize(true);
+}
+
 $("#minimize").addEventListener("click", () => win.minimize());
 
 // Крестик спрашивает. Раньше он молча прятал окно, и это сбивало с толку:
@@ -100,7 +145,7 @@ function closeSheet(sheet) {
     }, 220);
 }
 
-/// Два экрана: вход и само приложение. Нижний остров есть только у второго.
+// Панель навигации доступна после входа.
 function showApp(inside) {
     $("#auth").classList.toggle("hidden", inside);
     $("#home").classList.toggle("hidden", !inside);
@@ -278,7 +323,7 @@ async function activateGuestSubscription(rawLink) {
     wait($("#guestSubmit"), true);
     message($("#guestMessage"), "");
     try {
-        const { servers } = await fetchServers(url);
+        const result = await fetchServers(url);
         store.guestSubscription = url;
         state.guestMode = !store.loggedIn;
         state.usingSharedSubscription = true;
@@ -294,7 +339,7 @@ async function activateGuestSubscription(rawLink) {
         renderAccessMode();
         renderSubscription();
         renderSubSwitcher();
-        applyServers(servers);
+        applyServers(result, url);
         message($("#homeMessage"), "Гостевая подписка подключена.", "info");
     } catch (error) {
         message($("#guestMessage"), `Не удалось загрузить подписку: ${String(error)}`);
@@ -343,15 +388,35 @@ $("#guestSheet").addEventListener("click", (event) => {
     if (event.target === $("#guestSheet")) closeSheet($("#guestSheet"));
 });
 
+// Блокируем и поздние ответы старой сессии, и её локальную копию в Rust.
+store.onClear = async () => {
+    state.loadId++;
+    state.loadingServers = false;
+    state.subscription = null;
+    state.subscriptions = [];
+    const wasConnected = state.connected || state.busy;
+    state.activeServer = null;
+    state.connected = false;
+    resetServers();
+    showApp(false);
+    try {
+        await Promise.all([
+            invoke("clear_subscription"),
+            wasConnected ? invoke("disconnect") : Promise.resolve(),
+        ]);
+    } catch (error) {
+        console.error("Не удалось очистить кэш подписки", error);
+    }
+};
+
 $("#logout").addEventListener("click", async () => {
     try {
-        await invoke("disconnect");
+        store.clearGuest();
         if (!state.guestMode && store.refresh) await api.logout(store.refresh);
     } catch {
         // сервер мог не ответить — локальную сессию всё равно чистим
     }
-    if (state.guestMode) store.clearGuest();
-    else store.clear();
+    await store.clear();
     location.reload();
 });
 
@@ -364,10 +429,91 @@ async function enter() {
     renderMode();
     renderAccessMode();
     goTab("home");
-    await loadSubscription();
+    await loadSubscription({ preferCache: true });
 }
 
-async function loadSubscription() {
+function chooseSubscription(list) {
+    const wanted = localStorage.getItem("dp_sub_id");
+    const previous = list.findIndex(sub => sub.id != null && String(sub.id) === wanted);
+    const active = list.findIndex(isActive);
+    const index = previous >= 0 && (active < 0 || isActive(list[previous])) ? previous : Math.max(active, 0);
+    state.subscriptions = list;
+    state.subIndex = index;
+    state.subscription = list[index] || null;
+    const id = state.subscription?.id;
+    if (id != null) localStorage.setItem("dp_sub_id", String(id));
+    else localStorage.removeItem("dp_sub_id");
+    return wanted !== null && String(id) !== wanted;
+}
+
+// За полчаса можно несколько раз перезапустить клиент без повторного скачивания.
+// Это срок до проверки, а не срок удаления: старая копия пригодится без сети.
+const SUBSCRIPTION_TTL = 30 * 60 * 1000;
+
+function canAutoConnect(plan) {
+    return !plan || (isActive(plan) && daysUntil(plan.end_date) !== 0);
+}
+
+function recent(timestamp) {
+    const age = Date.now() - timestamp;
+    return Number.isFinite(age) && age >= 0 && age < SUBSCRIPTION_TTL;
+}
+
+async function restoreSubscription(currentLoad) {
+    const saved = store.loggedIn ? readSavedSubscriptions() : null;
+    const shared = store.guestSubscription;
+    if (saved) {
+        chooseSubscription(saved.list);
+        state.usingSharedSubscription = !saved.list.length && saved.url === shared;
+        renderAccessMode();
+        renderSubscription();
+        renderSubSwitcher();
+    }
+    const url = saved
+        ? state.subscription?.subscription_url || (saved.list.length <= 1 ? saved.url : null)
+        : !store.loggedIn && shared;
+    if (!url) return null;
+    const copy = await invoke("restore_subscription", { owner: store.scope, url }).catch(() => null);
+    if (!currentLoad() || !copy?.servers?.length) return null;
+    applyServers(copy, url);
+    state.loadingServers = false;
+    const usable = canAutoConnect(state.subscription);
+    if (usable) await autoConnectOnce();
+    return { fresh: usable && recent(copy.saved_at) && (!saved || recent(saved.savedAt)) };
+}
+
+async function loadSubscription({ preferCache = false } = {}) {
+    if (state.busy) return;
+    const id = ++state.loadId;
+    const owner = store.scope;
+    const current = () => state.loadId === id && store.scope === owner;
+    state.loadingServers = !state.servers.length;
+    try {
+        if (preferCache) {
+            const restored = await restoreSubscription(current);
+            if (!current()) return;
+            if (restored) {
+                if (!restored.fresh) {
+                    // Возвращаем управление окну, даже если кабинет зависнет.
+                    void readSubscription(current).catch(() => {
+                        if (current()) serviceHealth.failed();
+                    }).finally(() => {
+                        if (current()) state.loadingServers = false;
+                    });
+                } else if (store.loggedIn) {
+                    loadBalance();
+                    loadAccount();
+                }
+                return "cached";
+            }
+        }
+        return await readSubscription(current);
+    } finally {
+        if (id === state.loadId) state.loadingServers = false;
+    }
+}
+
+async function readSubscription(currentLoad) {
     message($("#homeMessage"), "");
     if (!state.servers.length) {
         $("#serverEmpty").innerHTML = loadingCapsule("Загружаем серверы");
@@ -390,53 +536,53 @@ async function loadSubscription() {
         state.subIndex = 0;
         renderSubscription();
         renderSubSwitcher();
-        await loadServers(sharedUrl);
-        return;
+        const source = await loadServers(sharedUrl, currentLoad);
+        if (!currentLoad()) return;
+        state.loadingServers = false;
+        if (source) await autoConnectOnce();
+        return source;
     }
 
     loadBalance(); // не ждём: баланс не мешает подключению
     loadAccount(); // тоже не ждём: нужна только для привязки почты
     let accountError = null;
+    let cachedAccount = false;
+    let changed = false;
     let ownUrl = null;
     try {
         const data = await api.subscriptions();
-        const list = Array.isArray(data.subscriptions) ? data.subscriptions : [];
-
-        // Подписок может быть несколько. Раньше бралась первая активная, а
-        // остальные пропадали молча — человек с двумя тарифами видел один и
-        // не понимал, куда делся второй.
-        state.subscriptions = list;
-        if (state.subIndex >= list.length) state.subIndex = 0;
-        if (!list.some(isActive)) state.subIndex = 0;
-        else if (!isActive(list[state.subIndex])) {
-            state.subIndex = list.findIndex(isActive);
+        if (!currentLoad()) return;
+        const list = Array.isArray(data?.subscriptions) ? data.subscriptions : [];
+        if ((!Array.isArray(data?.subscriptions) && readSavedSubscriptions()) ||
+            list.some(sub => !sub || typeof sub !== "object" || Array.isArray(sub))) {
+            throw new Error("Кабинет не вернул список подписок.");
         }
 
-        let current = list[state.subIndex] || null;
-        if (!current) {
+        if (!list.length) {
             const single = await api.subscription().catch(() => null);
-            if (single && (single.id || single.subscription_url)) {
-                current = single;
-                state.subscriptions = [single];
-                state.subIndex = 0;
-            }
+            if (!currentLoad()) return;
+            if (single && (single.id || single.subscription_url)) list.push(single);
         }
-        state.subscription = current;
-        ownUrl = current?.subscription_url || null;
-        if (!ownUrl) {
+        changed = chooseSubscription(list);
+        ownUrl = state.subscription?.subscription_url || null;
+        // Общая ссылка кабинета не указывает, какому из нескольких тарифов она принадлежит.
+        if (!ownUrl && list.length <= 1) {
             const link = await api.connectionLink().catch(() => null);
             ownUrl = link?.subscription_url || null;
+            if (!ownUrl && list.length === 1 && readSavedSubscriptions()?.list.some(
+                sub => sub.id === list[0].id && isActive(list[0])
+            )) throw new Error("Кабинет не вернул ссылку подписки.");
         }
     } catch (error) {
+        if (!currentLoad()) return;
         accountError = error;
         // Кабинет не ответил — берём последнее, что знали о подписках: адрес
         // подписки от этого не меняется, а узлы работают и без кабинета.
         const saved = readSavedSubscriptions();
         if (saved) {
-            state.subscriptions = saved.list;
-            state.subIndex = Math.min(state.subIndex, saved.list.length - 1);
-            state.subscription = saved.list[state.subIndex] || null;
-            ownUrl = state.subscription?.subscription_url || saved.url || null;
+            cachedAccount = true;
+            changed = chooseSubscription(saved.list);
+            ownUrl = state.subscription?.subscription_url || (saved.list.length <= 1 ? saved.url : null);
             accountError = null;
         } else {
             state.subscription = null;
@@ -444,9 +590,21 @@ async function loadSubscription() {
             state.subIndex = 0;
         }
     }
-    if (!accountError && ownUrl) saveSubscriptions(state.subscriptions, ownUrl);
+    if (!currentLoad()) return;
+    if (!cachedAccount && !accountError) {
+        if (ownUrl) saveSubscriptions(state.subscriptions, ownUrl);
+        else if (!state.subscriptions.length && sharedUrl) saveSubscriptions([], sharedUrl);
+        else localStorage.removeItem("dp_last_subs");
+    }
 
-    const url = ownUrl || sharedUrl;
+    if (changed) {
+        state.loadingServers = true;
+        resetServers();
+        if (state.connected) await disconnectNow();
+        if (!currentLoad()) return;
+        message($("#homeMessage"), "Предыдущая подписка недоступна. Проверьте выбранный тариф.", "info");
+    }
+    const url = ownUrl || (state.subscriptions.length ? null : sharedUrl);
     state.usingSharedSubscription = Boolean(sharedUrl && url === sharedUrl);
     renderAccessMode();
     renderSubscription();
@@ -461,11 +619,15 @@ async function loadSubscription() {
         return;
     }
 
-    const loaded = await loadServers(url);
-    if (loaded) await autoConnectOnce();
+    const loaded = await loadServers(url, currentLoad);
+    if (!currentLoad()) return;
+    const source = cachedAccount && loaded ? "cached" : loaded;
+    state.loadingServers = false;
+    if (loaded && !changed && canAutoConnect(state.subscription)) await autoConnectOnce();
+    if (!currentLoad()) return;
     // Как на Android: заработала собственная подписка — больше не занимаем
     // место в лимите устройств владельца общей ссылки.
-    if (loaded && ownUrl && sharedUrl && ownUrl !== sharedUrl) {
+    if (source === "fresh" && ownUrl && sharedUrl && ownUrl !== sharedUrl) {
         store.clearGuest();
         state.usingSharedSubscription = false;
         renderAccessMode();
@@ -476,6 +638,7 @@ async function loadSubscription() {
             "info"
         );
     }
+    return source;
 }
 
 const isActive = (sub) =>
@@ -535,11 +698,18 @@ $("#subscriptionCard").addEventListener("click", () => {
 });
 
 async function switchSubscription(index) {
-    if (index === state.subIndex) return;
+    if (state.busy || state.loadingServers || index === state.subIndex) return;
+    const next = state.subscriptions[index];
+    if (next?.id == null) return;
+    // Отменяем фоновую загрузку до отключения прежнего туннеля.
+    const id = ++state.loadId;
+    localStorage.setItem("dp_sub_id", String(next.id));
     state.subIndex = index;
-    // серверы принадлежат подписке: переключились — перечитываем
+    state.subscription = next;
+    resetServers();
+    renderSubscription();
     if (state.connected) await disconnectNow();
-    await loadSubscription();
+    if (id === state.loadId) await loadSubscription({ preferCache: true });
 }
 
 // ================= общий выбор =================
@@ -684,7 +854,7 @@ function renderPlans() {
         list.append(linkNode("p", { className: "hint", textContent: "Подписки пока нет — выберите тариф ниже." }));
     }
     state.subscriptions.forEach((sub, index) => {
-        const days = sub.days_left ?? daysUntil(sub.end_date);
+        const days = daysUntil(sub.end_date) ?? sub.days_left ?? null;
         const [label, tone] = !isActive(sub) ? ["Не активна", "bad"]
             : days === null ? ["Активна", "ok"]
             : days <= 0 ? ["Последний день", "warn"]
@@ -929,6 +1099,7 @@ async function buy(action, successText, button) {
         loadTariffs(true);
         message($("#plansMessage"), successText, "info");
     } catch (error) {
+        if (error instanceof UnconfirmedPurchase) await loadSubscription();
         message($("#plansMessage"), error.message);
         wait(button, false);
     }
@@ -949,15 +1120,21 @@ function deviceId() {
     return id;
 }
 
-async function loadServers(url) {
+async function loadServers(url, currentLoad) {
+    if (state.serverUrl && state.serverUrl !== url) {
+        state.loadingServers = true;
+        resetServers();
+    }
     try {
         const result = await fetchServers(url);
-        applyServers(result.servers);
+        if (!currentLoad()) return;
+        applyServers(result, url);
         // панель не ответила, серверы — из сохранённой копии: это тоже
         // недоступность сервиса, и сказать о ней надо тем же языком
         if (result.cached) serviceHealth.set(true);
-        return true;
+        return result.cached ? "cached" : "fresh";
     } catch (error) {
+        if (!currentLoad()) return;
         serverEmpty("Серверы не загрузились");
         message($("#homeMessage"), String(error));
         return false;
@@ -1151,7 +1328,7 @@ function showLinkDone(card, text) {
 // Последний удачный ответ кабинета о подписках — на случай, когда он лежит.
 function saveSubscriptions(list, url) {
     try {
-        localStorage.setItem("dp_last_subs", JSON.stringify({ list, url }));
+        localStorage.setItem("dp_last_subs", JSON.stringify({ owner: store.scope, list, url, savedAt: Date.now() }));
     } catch {
         // переполнено хранилище — не страшно, просто не будет запаса
     }
@@ -1160,7 +1337,9 @@ function saveSubscriptions(list, url) {
 function readSavedSubscriptions() {
     try {
         const saved = JSON.parse(localStorage.getItem("dp_last_subs") || "null");
-        return saved && Array.isArray(saved.list) && (saved.list.length || saved.url) ? saved : null;
+        return saved && saved.owner === store.scope && Array.isArray(saved.list)
+            && saved.list.every(sub => sub && typeof sub === "object" && !Array.isArray(sub))
+            && typeof saved.url === "string" && saved.url ? saved : null;
     } catch {
         return null;
     }
@@ -1199,18 +1378,72 @@ function renderServiceState(down, status = serviceHealth.status) {
 serviceHealth.onChange(renderServiceState);
 
 function fetchServers(url) {
-    return invoke("load_subscription", { url, hwid: deviceId() });
+    return invoke("load_subscription", { url, hwid: deviceId(), owner: store.scope });
 }
 
-function applyServers(servers) {
-    state.servers = servers;
-    const saved = Number(localStorage.getItem("dp_server") || 0);
-    state.selected = saved < state.servers.length ? saved : 0;
+function resetServers() {
+    state.servers = [];
+    state.selected = 0;
+    state.pings = [];
+    state.revision = null;
+    state.serverUrl = null;
+    $("#serversTitle").title = "";
+    $("#savedTime").textContent = "";
+    $("#savedTime").title = "";
+    state.sortByPing = false;
+    renderSort();
+    $("#serverSearch").value = "";
     renderServer();
+}
+
+function serverKey(server) {
+    return server.key || server.name;
+}
+
+function savedKeys() {
+    try {
+        return JSON.parse(localStorage.getItem("dp_server_keys")) || {};
+    } catch {
+        return {};
+    }
+}
+
+function rememberServer(server) {
+    const keys = savedKeys();
+    keys[state.subscription?.id ?? "guest"] = { key: serverKey(server), name: server.name };
+    localStorage.setItem("dp_server_keys", JSON.stringify(keys));
+    localStorage.removeItem("dp_server");
+}
+
+function applyServers({ servers, revision, saved_at }, url) {
+    state.serverUrl = url;
+    $("#serversTitle").title = saved_at ? "Список сохранён " + new Date(saved_at).toLocaleString("ru-RU") : "";
+    const stamp = new Date(saved_at);
+    const sameDay = new Date().toDateString() === stamp.toDateString();
+    $("#savedTime").textContent = !saved_at ? "" : sameDay
+        ? "Сохранено в " + stamp.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })
+        : "Сохранено " + stamp.toLocaleDateString("ru-RU");
+    $("#savedTime").title = $("#serversTitle").title;
+    const saved = savedKeys()[state.subscription?.id ?? "guest"];
+    const legacy = Number(localStorage.getItem("dp_server") || 0);
+    const target = state.activeServer || saved;
+    let index = target ? servers.findIndex(s => serverKey(s) === target.key) : -1;
+    if (index < 0 && target && servers.filter(s => s.name === target.name).length === 1) {
+        index = servers.findIndex(s => s.name === target.name);
+    }
+    if (!target && Number.isInteger(legacy) && legacy >= 0 && legacy < servers.length) index = legacy;
+    state.servers = servers;
+    state.revision = revision;
+    state.selected = Math.max(0, index);
+    state.pings = [];
+    if (!state.activeServer && servers.length) rememberServer(servers[state.selected]);
+    renderServer();
+    $("#serverList").querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest" });
 }
 
 function renderSubscription() {
     const sub = state.subscription;
+    $("#planName").title = "";
     const chip = $("#days");
     const row = $("#trafficRow");
     chip.classList.add("hidden");
@@ -1228,10 +1461,11 @@ function renderSubscription() {
         return;
     }
     $("#planName").textContent = sub.tariff_name || (sub.is_trial ? "Пробная подписка" : "Подписка");
+    $("#planName").title = $("#planName").textContent;
     $("#planState").textContent = sub.end_date ? `до ${dateShort(sub.end_date)}` : "Срок неизвестен";
 
     // остаток — меткой: бирюзовая, на исходе (до недели) жёлтая, истекла — красная
-    const days = sub.days_left ?? daysUntil(sub.end_date);
+    const days = daysUntil(sub.end_date) ?? sub.days_left ?? null;
     if (days !== null) {
         const expired = days <= 0 && !isActive(sub);
         chip.textContent = expired ? "Истекла" : `${days} ${plural(days, "день", "дня", "дней")}`;
@@ -1249,8 +1483,8 @@ function renderSubscription() {
 
 /// Пусто в списке серверов — говорим почему, одной строкой на его месте.
 function serverEmpty(text) {
-    $("#serverEmpty").textContent = text; // заодно снимает капсулу загрузки
-    renderServer();
+    $("#serverEmpty").textContent = text;
+    resetServers();
 }
 
 /// Флаг в начале названия: «🇩🇪 Германия · Франкфурт» → «🇩🇪».
@@ -1260,38 +1494,101 @@ function leadingFlag(name) {
     return match ? match[0] : null;
 }
 
-/// Серверы прямо на главной: стеклянное окно со строками, как на телефоне.
+// У части серверов в названии указан тип сети, затем страна и город.
+function serverLabel(server) {
+    const name = nameWithoutFlag(server.name);
+    const parts = name.split(/\s+[·•|]\s+/);
+    const type = parts.length > 1 && /^(wi-?fi|lte|5g|4g)$/i.test(parts[0]) ? parts.shift() : "";
+    const primary = parts.shift();
+    const tags = server.description || server.transport?.join?.(" · ").toUpperCase() || "";
+    const secondary = [...parts, type].filter(Boolean).join(" · ") || tags;
+    return { primary, secondary, tags };
+}
+
+// WebView2 не всегда поддерживает флаги-эмодзи. Для прочих стран показываем их код.
+function serverFlag(name) {
+    const flag = leadingFlag(name);
+    if (!flag) return '<span class="flag"><svg class="ic" viewBox="0 0 24 24"><use href="#i-globe"/></svg></span>';
+    if (!/^\p{Regional_Indicator}{2}$/u.test(flag)) return `<span class="flag">${escape(flag)}</span>`;
+    const iso = Array.from(flag, c => String.fromCharCode(c.codePointAt(0) - 0x1f1e6 + 65)).join("");
+    const drawn = ["NL", "DE", "PL", "FR", "FI", "CH", "AT", "SE", "RU"].includes(iso);
+    return `<span class="flag" data-iso="${iso}">${drawn ? "" : iso}</span>`;
+}
+
+function serverIndices() {
+    const words = ($("#serverSearch").value || "").trim().toLowerCase().split(/\s+/);
+    const indices = state.servers.map((_, index) => index).filter(index => {
+        const server = state.servers[index];
+        const text = [server.name, server.description, ...(server.transport || [])].join(" ").toLowerCase();
+        return words.every(word => text.includes(word));
+    });
+    // Сортируем только отображение. Команда connect принимает исходный индекс ядра.
+    if (state.sortByPing) indices.sort((a, b) => pingRank(a) - pingRank(b));
+    return indices;
+}
+
 function renderServer() {
     const list = $("#serverList");
     const has = state.servers.length > 0;
-    $("#serversTitle").textContent = has ? `СЕРВЕРЫ · ${state.servers.length}` : "СЕРВЕРЫ";
-    $("#serverEmpty").classList.toggle("hidden", has);
-    list.classList.toggle("hidden", !has);
+    const indices = serverIndices();
+    $("#serversTitle").textContent = has
+        ? (indices.length === state.servers.length ? String(indices.length) : `${indices.length} / ${state.servers.length}`)
+        : "";
+    if (has && !indices.length) $("#serverEmpty").textContent = "Нет совпадений. Попробуйте другое название.";
+    $("#serverEmpty").classList.toggle("hidden", Boolean(indices.length));
+    list.classList.toggle("hidden", !indices.length);
+    const scroll = list.scrollTop;
     list.innerHTML = "";
-
-    state.servers.forEach((server, index) => {
+    for (const index of indices) {
+        const server = state.servers[index];
         const button = document.createElement("button");
-        button.className = "item server";
-        button.setAttribute("aria-selected", String(index === state.selected));
-        // подпись узла из панели, если её задали, иначе — метки транспорта
-        const tags = server.description
-            || (Array.isArray(server.transport) ? server.transport.join(" · ").toUpperCase() : "");
-        button.innerHTML =
-            `<span class="tile flag">${escape(leadingFlag(server.name) || "🌐")}</span>` +
-            `<span class="grow"><b>${escape(nameWithoutFlag(server.name))}</b>` +
-            (tags ? `<span class="tags ellipsis">${escape(tags)}</span>` : "") + "</span>" +
-            (state.pinging ? `<span class="ping wait">${DOTS}</span>` : pingChip(state.pings[index]));
+        button.className = "server";
+        const selected = state.activeServer
+            ? serverKey(server) === state.activeServer.key
+            : index === state.selected;
+        button.setAttribute("aria-pressed", String(selected));
+        const { primary, secondary, tags } = serverLabel(server);
+        button.title = [server.name, tags].filter(Boolean).join(" · ");
+        button.innerHTML = serverFlag(server.name)
+            + `<span class="grow"><b class="ellipsis">${escape(primary)}</b>`
+            + (secondary ? `<span class="location ellipsis">${escape(secondary)}</span>` : "") + "</span>"
+            + (selected ? '<svg class="ic" viewBox="0 0 24 24"><use href="#i-check"/></svg>' : "")
+            + (state.pinging ? `<span class="ping wait">${DOTS}</span>` : pingChip(state.pings[index]));
         button.addEventListener("click", async () => {
-            if (state.busy || index === state.selected) return;
+            if (state.busy || state.loadingServers || selected) return;
             state.selected = index;
-            localStorage.setItem("dp_server", String(index));
+            rememberServer(server);
             renderServer();
-            if (state.connected) await connect(); // на лету переключаемся на выбранный узел
+            if (state.connected) await connect();
         });
         list.append(button);
-    });
+    }
+    list.scrollTop = scroll;
+    renderConnection();
     renderHeadConn();
 }
+
+$("#serverSearch").addEventListener("input", () => {
+    $("#serverList").scrollTop = 0;
+    renderServer();
+});
+
+function renderSort() {
+    const button = $("#sortServers");
+    button.setAttribute("aria-pressed", String(state.sortByPing));
+    button.title = state.sortByPing ? "Порядок подписки" : "Сортировать по задержке";
+    button.setAttribute("aria-label", button.title);
+}
+
+$("#sortServers").addEventListener("click", () => {
+    state.sortByPing = !state.sortByPing;
+    renderSort();
+    $("#serverList").scrollTop = 0;
+    renderServer();
+    if (state.sortByPing && !state.pings.length && !state.pinging) $("#pingButton").click();
+});
+
+$("#latencyValue").addEventListener("click", () => $("#pingButton").click());
 
 // Пороги те же, что в приложении на Android: список серверов должен
 // читаться одинаково, с какого бы устройства человек ни смотрел.
@@ -1312,7 +1609,9 @@ $("#pingButton").addEventListener("click", async () => {
     state.pinging = true;
     renderServer();
     try {
-        state.pings = await invoke("ping_servers");
+        const servers = state.servers;
+        const pings = await invoke("ping_servers");
+        if (servers === state.servers) state.pings = pings;
     } catch (error) {
         // Замер — вещь необязательная: список серверов остаётся рабочим
         // и без него, поэтому молчим в интерфейсе, а не пугаем ошибкой.
@@ -1334,11 +1633,16 @@ async function refreshAll(button) {
     const spun = new Promise((resolve) => setTimeout(resolve, 700));
     try {
         state.renewals = {};
-        await loadSubscription();
+        const source = await loadSubscription();
+        if (!source) return;
+        const id = state.loadId;
         if (state.tariffs) loadTariffs(true);
         await spun;
         const note = $("#homeMessage");
-        if (note.classList.contains("hidden") && state.servers.length) {
+        if (id !== state.loadId) return;
+        if (source === "cached") {
+            message(note, "Не удалось обновить подписку. Показан сохранённый список.", "info");
+        } else if (note.classList.contains("hidden") && state.servers.length) {
             message(note, `Список обновлён · серверов: ${state.servers.length}`, "info");
             setTimeout(() => {
                 if (note.textContent.startsWith("Список обновлён")) message(note, "");
@@ -1389,10 +1693,8 @@ $$("#modes button").forEach((button) => {
 
 function renderMode() {
     $$("#modes button").forEach((button) =>
-        button.setAttribute("aria-selected", String((button.dataset.mode === "tun") === state.tun))
+        button.setAttribute("aria-pressed", String((button.dataset.mode === "tun") === state.tun))
     );
-    // подложка выбранного режима едет к нему — см. .segmented::before
-    $("#modes").dataset.active = state.tun ? "1" : "0";
     $("#modeHint").textContent = state.tun
         ? "Весь трафик системы, включая игры и торренты. Пароль система спросит не больше одного раза — дальше без него."
         : "Без пароля. Настраивает прокси рабочего стола: браузеры и оконные программы. Консольные пойдут мимо.";
@@ -1412,23 +1714,35 @@ async function disconnectNow() {
     try {
         await invoke("disconnect");
     } finally {
+        state.activeServer = null;
         state.connected = false;
+        renderServer();
         await setBusy(false);
     }
 }
 
+async function connectIndex(index) {
+    const server = state.servers[index];
+    if (!server) throw new Error("Выберите доступный сервер.");
+    await invoke("connect", { index, tun: state.tun, revision: state.revision });
+    state.connectedSince = Date.now();
+    state.activeServer = { name: server.name, key: serverKey(server) };
+    renderServer();
+}
+
 async function connect() {
-    if (!state.servers.length) {
+    if (state.loadingServers || !state.servers.length) {
         message($("#homeMessage"), "Дождитесь загрузки подписки.");
         return;
     }
     message($("#homeMessage"), "");
     await setBusy(true, state.tun ? "Поднимаю туннель…" : "Подключение…");
     try {
-        await invoke("connect", { index: state.selected, tun: state.tun });
+        await connectIndex(state.selected);
         state.connected = true;
         await verifyConnection();
     } catch (error) {
+        state.activeServer = null;
         state.connected = false;
         // Права здесь не нужны приложению целиком: их спрашивает движок
         // ровно на создание интерфейса и правку маршрутов. Отказ в правах
@@ -1459,7 +1773,7 @@ async function verifyConnection() {
     for (const index of candidates) {
         await setBusy(true, `«${nameOf(first)}» не отвечает · пробую «${nameOf(index)}»`);
         try {
-            await invoke("connect", { index, tun: state.tun });
+            await connectIndex(index);
         } catch {
             continue;
         }
@@ -1479,7 +1793,7 @@ async function verifyConnection() {
         await setBusy(true, "Возвращаюсь к выбранному серверу…");
         state.selected = first;
         renderServer();
-        await invoke("connect", { index: first, tun: state.tun });
+        await connectIndex(first);
     }
     message(
         $("#homeMessage"),
@@ -1488,53 +1802,52 @@ async function verifyConnection() {
 }
 
 /** Остальные узлы: сначала ответившие быстрее, неизмеренные — потом. */
+function pingRank(index) {
+    const ping = state.pings[index];
+    return typeof ping === "number" && ping >= 0 ? ping : Number.MAX_SAFE_INTEGER;
+}
+
 function otherServersByPing(exclude) {
-    const rank = (index) => {
-        const ping = state.pings?.[index];
-        return typeof ping === "number" && ping >= 0 ? ping : Number.MAX_SAFE_INTEGER;
-    };
     return state.servers
         .map((_, index) => index)
         .filter((index) => index !== exclude)
-        .sort((a, b) => rank(a) - rank(b));
+        .sort((a, b) => pingRank(a) - pingRank(b));
+}
+
+function renderConnection() {
+    const server = state.activeServer || state.servers[state.selected];
+    const label = server ? nameWithoutFlag(server.name) : "Выберите сервер";
+    if (!state.busy) $("#stateText").textContent = label;
+    $("#stateText").title = $("#stateText").textContent;
+    const index = state.activeServer
+        ? state.servers.findIndex(s => serverKey(s) === state.activeServer.key)
+        : state.selected;
+    const latency = state.pings[index];
+    $("#latencyValue").textContent = index < 0 || !server ? "—"
+        : state.pinging ? "Измеряем…" : latency == null ? "Измерить"
+        : latency < 0 ? "Нет ответа" : `${latency} мс`;
+    $("#latencyValue").disabled = index < 0 || !server || state.pinging;
+    $("#power").disabled = state.busy || (!state.connected && !state.servers.length);
+    $$("#modes button").forEach(button => { button.disabled = state.busy || state.connected; });
 }
 
 async function setBusy(busy, text) {
     state.busy = busy;
     document.body.classList.toggle("busy", busy);
     document.body.classList.toggle("connected", state.connected && !busy);
-    $("#power").disabled = busy;
-
-    // Как на Android: крупное слово и строка под ним.
-    const server = state.servers[state.selected];
-    // Заголовок — одним словом; подробности вроде «Проверяю связь…» и
-    // «пробую соседний сервер» — строкой под ним.
     const leaving = busy && /^Отключ/.test(text || "");
-    const title = busy
+    $("#stateTitle").textContent = busy
         ? (leaving ? "Отключение…" : "Подключение…")
-        : state.connected ? "Защищено" : "Не защищено";
-    const line = busy
-        ? (text && text !== title ? text : (server ? nameWithoutFlag(server.name) : ""))
-        : state.connected ? trafficLine(0, 0) : "Нажмите, чтобы подключиться";
-    if (state.connected && !busy) {
-        if (!state.connectedSince) state.connectedSince = Date.now();
-    } else if (!state.connected) {
-        state.connectedSince = 0;
-    }
-    $("#power").title = state.connected ? "Отключиться" : "Подключиться";
+        : state.connected ? "Подключено" : "Отключено";
+    if (busy) $("#stateText").textContent = text || "";
+    $("#powerLabel").textContent = busy ? "Подождите…" : state.connected ? "Отключить" : "Подключить";
+    if (!state.connected) state.connectedSince = 0;
+    else if (!busy && !state.connectedSince) state.connectedSince = Date.now();
+    renderConnection();
     renderHeadConn();
-    const status = $(".status");
-    if ($("#stateTitle").textContent !== title) {
-        status.classList.remove("changed");
-        void status.offsetWidth; // перезапуск анимации
-        status.classList.add("changed");
-    }
-    $("#stateTitle").textContent = title;
-    $("#stateText").textContent = line;
     trafficWatch(state.connected && !busy);
 }
 
-/// Название узла без флага в начале: флаг уже стоит у страны на карте.
 function nameWithoutFlag(name) {
     const text = String(name || "").trim();
     const stripped = text.replace(/^(?:\p{Regional_Indicator}{2}|\p{Extended_Pictographic}\uFE0F?)\s*/u, "");
@@ -1546,22 +1859,23 @@ function nameWithoutFlag(name) {
 let trafficTimer = null;
 let clockTimer = null;
 
-const trafficLine = (down, up) => `↓ ${formatBytes(down)} · ↑ ${formatBytes(up)}`;
-
-/// Пока подключены, под словом «Защищено» идут счётчики. Спрашиваем ядро раз
-/// в две секунды и только когда окно на экране: свёрнутому цифры не нужны.
+// Счётчики относятся к текущему соединению. Смена вида не перезапускает таймер.
 function trafficWatch(on) {
     clearInterval(trafficTimer);
     clearInterval(clockTimer);
     trafficTimer = null;
     clockTimer = null;
+    $("#received").textContent = "—";
+    $("#sent").textContent = "—";
     if (!on) return;
+    const server = state.activeServer;
     const tick = async () => {
         if (document.hidden) return;
         try {
             const traffic = await invoke("traffic");
-            if (!traffic || !state.connected || state.busy) return;
-            $("#stateText").textContent = trafficLine(traffic.down || 0, traffic.up || 0);
+            if (!traffic || !state.connected || state.busy || server !== state.activeServer) return;
+            $("#received").textContent = formatBytes(traffic.down ?? 0);
+            $("#sent").textContent = formatBytes(traffic.up ?? 0);
         } catch {
             // счётчики — не главное: молчим, подключение от них не зависит
         }
@@ -1571,15 +1885,17 @@ function trafficWatch(on) {
     clockTimer = setInterval(renderHeadConn, 1000);
 }
 
-/// В шапке, пока подключены: флаг, город и время на связи.
+// В компактном режиме часы находятся справа от названия сервера.
 function renderHeadConn() {
     const node = $("#headConn");
-    const server = state.servers[state.selected];
+    const server = state.activeServer;
     const on = state.connected && !state.busy && Boolean(server);
     node.classList.toggle("hidden", !on);
-    // без подключения — серая капсула; пока подключаемся, капсулы нет совсем
-    $("#headIdle").classList.toggle("hidden", on || state.busy);
-    if (!on) return;
+    if (!on) {
+        $("#elapsed").textContent = "00:00:00";
+        node.textContent = "";
+        return;
+    }
     const name = nameWithoutFlag(server.name);
     // «Wi-Fi • Нидерланды • Лимбург» → «Лимбург»: в заголовке место узкое,
     // хватает города. Разделитель в панели бывает и «·», и «•».
@@ -1587,9 +1903,9 @@ function renderHeadConn() {
     const seconds = Math.max(0, Math.floor((Date.now() - (state.connectedSince || Date.now())) / 1000));
     const pad = (value) => String(value).padStart(2, "0");
     const time = `${pad(Math.floor(seconds / 3600))}:${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}`;
-    // время — отдельным куском: длинный город обрезается, а часы видны всегда
+    $("#elapsed").textContent = time;
     node.innerHTML = `<span class="where">${escape([leadingFlag(server.name), city].filter(Boolean).join(" "))}</span>`
-        + `<span class="time">&nbsp;· ${time}</span>`;
+        + `<span class="time">${time}</span>`;
 }
 
 /// Как на Android: «163,6 МБ».
@@ -1712,28 +2028,10 @@ async function startUpdate(now, later) {
     }
 }
 
-// ================= старт =================
-
-(async () => {
-    // Раньше входа: галочки должны показывать правду с первого кадра, а не
-    // после того, как подписка загрузится.
-    await initAutostart();
-
-    renderThemes();
-    // версия — мелкой строкой внизу «Ещё»; нет её — строка просто пустая
-    window.__TAURI__.app?.getVersion?.()
-        .then((version) => { $("#appVersion").textContent = `DarkPrince VPN ${version}`; })
-        .catch(() => {});
-    if (store.loggedIn || store.guestSubscription) await enter();
-    else showApp(false);
-
-    checkUpdate();
-    setInterval(checkUpdate, UPDATE_EVERY);
-})();
-
 // ================= оформление =================
 
 const THEMES = [
+    { id: "alpine", title: "Альпы" },
     { id: "night", title: "Аква" },
     { id: "sunset", title: "Закат" },
     { id: "indigo", title: "Индиго" },
@@ -1767,7 +2065,7 @@ function renderThemes() {
 }
 
 function applyTheme(id) {
-    const known = THEMES.some((theme) => theme.id === id) ? id : "night";
+    const known = THEMES.some((theme) => theme.id === id) ? id : "alpine";
     document.documentElement.dataset.theme = known;
     localStorage.setItem("dp_theme", known);
     renderThemes();
@@ -1860,3 +2158,21 @@ function escapeHtml(text) {
         "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
     })[ch]);
 }
+
+// ================= старт =================
+
+(async () => {
+    // Получение настроек ОС не блокирует чтение локальной подписки.
+    if (window.matchMedia) initLayout();
+    void initAutostart();
+    renderThemes();
+    // версия — мелкой строкой внизу «Ещё»; нет её — строка просто пустая
+    window.__TAURI__.app?.getVersion?.()
+        .then((version) => { $("#appVersion").textContent = `DarkPrince VPN ${version}`; })
+        .catch(() => {});
+    if (store.loggedIn || store.guestSubscription) await enter();
+    else showApp(false);
+
+    checkUpdate();
+    setInterval(checkUpdate, UPDATE_EVERY);
+})();

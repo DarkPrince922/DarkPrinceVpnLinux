@@ -2,16 +2,19 @@
 //
 // Запросы уходят не из страницы, а через Rust — у окна приложения свой
 // источник, и браузерное правило одного источника наружу бы его не пустило.
-// Адрес по умолчанию — наш сайт: он переносит запросы в кабинет, поэтому
-// приложению достаточно одного домена, а адрес панели наружу не торчит.
 
-const DEFAULT_BASE = "https://dprince.online/api";
+const DEFAULT_BASE = "https://cabinet.dprince.online/api";
 
 const invoke = (command, args) => window.__TAURI__.core.invoke(command, args);
 
 const store = {
     get base() {
-        return localStorage.getItem("dp_base") || DEFAULT_BASE;
+        const saved = localStorage.getItem("dp_base")?.trim().replace(/\/+$/, "");
+        // Ранее штатный адрес мог сохраниться в настройках приложения.
+        if (!saved || saved === "https://dprince.online/api" || saved === "https://cabinet.darkprincepanel.ru/api") {
+            return DEFAULT_BASE;
+        }
+        return saved;
     },
     get access() {
         return localStorage.getItem("dp_access");
@@ -44,8 +47,24 @@ const store = {
     set updateHidden(version) {
         localStorage.setItem("dp_update_hidden", version);
     },
-    save(auth) {
+    // Отдельная метка на каждый вход. Сохраняется при перезапуске и обновлении токенов.
+    get scope() {
+        let id = localStorage.getItem("dp_session");
+        if (!id) {
+            id = crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+            localStorage.setItem("dp_session", id);
+        }
+        return JSON.stringify([this.base, id]);
+    },
+    forgetAccount() {
+        for (const key of ["dp_access", "dp_refresh", "dp_expires", "dp_subscription",
+            "dp_last_subs", "dp_server", "dp_server_keys", "dp_sub_id", "dp_session"]) {
+            localStorage.removeItem(key);
+        }
+    },
+    save(auth, renewing = false) {
         if (!auth || !auth.access_token) return false;
+        if (!renewing) this.forgetAccount();
         localStorage.setItem("dp_access", auth.access_token);
         if (auth.refresh_token) localStorage.setItem("dp_refresh", auth.refresh_token);
         const seconds = Number(auth.expires_in || 0);
@@ -53,9 +72,8 @@ const store = {
         return true;
     },
     clear() {
-        ["dp_access", "dp_refresh", "dp_expires", "dp_subscription"].forEach((key) =>
-            localStorage.removeItem(key)
-        );
+        this.forgetAccount();
+        return this.onClear?.();
     },
     clearGuest() {
         localStorage.removeItem("dp_guest_subscription");
@@ -108,11 +126,12 @@ function extractMessage(body, status) {
 let refreshing = null;
 
 async function refreshTokens() {
-    if (refreshing) return refreshing;
+    const scope = store.scope;
+    if (refreshing?.scope === scope) return refreshing.promise;
     const token = store.refresh;
     if (!token) return null;
 
-    refreshing = (async () => {
+    const promise = (async () => {
         try {
             const response = await invoke("http", {
                 request: {
@@ -122,6 +141,7 @@ async function refreshTokens() {
                     body: JSON.stringify({ refresh_token: token }),
                 },
             });
+            if (store.scope !== scope || store.refresh !== token) return null;
             if (response.status < 200 || response.status >= 300) {
                 // Выходим из аккаунта только на 401. Раньше сюда попадал
                 // любой ответ 4xx, и человек оказывался на экране входа из-за
@@ -132,19 +152,23 @@ async function refreshTokens() {
                 // беду с токеном — просрочен, отозван, нет в базе, аккаунт не
                 // активен, — и никогда не отвечает 403. Значит 403 пришёл не
                 // от кабинета, а от чего-то по дороге.
-                if (response.status === 401) store.clear();
+                if (response.status === 401) {
+                    await store.clear();
+                    location.reload();
+                }
                 return null;
             }
             const auth = JSON.parse(response.body);
-            return store.save(auth) ? auth.access_token : null;
+            return store.save(auth, true) ? auth.access_token : null;
         } catch {
-            return store.access;
+            return scope === store.scope ? store.access : null;
         } finally {
-            setTimeout(() => (refreshing = null), 0);
+            setTimeout(() => { if (refreshing?.promise === promise) refreshing = null; }, 0);
         }
     })();
 
-    return refreshing;
+    refreshing = { scope, promise };
+    return promise;
 }
 
 async function validToken() {
@@ -252,11 +276,18 @@ const serviceHealth = {
     },
 };
 
-async function request(path, { method = "GET", body, raw = false } = {}) {
+class UnconfirmedPurchase extends Error {}
+
+async function request(path, { method = "GET", body, raw = false, purchase = false } = {}) {
     const url = `${store.base}/${path}`;
     const needsAuth = !AUTH_FREE.test(url);
+    const scope = store.scope;
+    const checkSession = () => {
+        if (scope !== store.scope) throw new Error("Сессия изменилась.");
+    };
 
     const send = async (token) => {
+        checkSession();
         const headers = {};
         if (body !== undefined) headers["Content-Type"] = "application/json";
         if (token) headers.Authorization = `Bearer ${token}`;
@@ -274,6 +305,7 @@ async function request(path, { method = "GET", body, raw = false } = {}) {
             serviceHealth.failed();
             throw error;
         }
+        checkSession();
         if (response.status >= 500) serviceHealth.failed();
         else serviceHealth.ok();
         return response;
@@ -290,11 +322,25 @@ async function request(path, { method = "GET", body, raw = false } = {}) {
     if (response.status < 200 || response.status >= 300) {
         throw new Error(messageForStatus(response.status, extractMessage(response.body, response.status)));
     }
+    let data;
     try {
-        return JSON.parse(response.body || "{}");
+        data = JSON.parse(response.body);
     } catch {
-        return {};
+        if (!purchase) return {};
     }
+    if (purchase) {
+        // Страница обслуживания иногда отвечает HTTP 200. Покупку повторять вслепую нельзя.
+        const status = String(data?.status || "").toLowerCase();
+        const rejected = data?.error || data?.success === false || data?.ok === false ||
+            ["failed", "error", "rejected", "pending", "cancelled"].includes(status);
+        const confirmed = !rejected && (data?.success === true || data?.ok === true ||
+            status === "success" || data?.subscription_id != null || data?.subscription?.id != null ||
+            data?.end_date || data?.new_end_date);
+        if (!confirmed) {
+            throw new UnconfirmedPurchase("Кабинет не подтвердил операцию. Проверьте баланс и подписку перед повторной оплатой.");
+        }
+    }
+    return data ?? {};
 }
 
 const api = {
@@ -339,6 +385,7 @@ const api = {
     purchaseOptions: () => request("cabinet/subscription/purchase-options"),
     purchaseTariff: (tariffId, periodDays) =>
         request("cabinet/subscription/purchase-tariff", {
+            purchase: true,
             method: "POST",
             body: { tariff_id: tariffId, period_days: periodDays },
         }),
@@ -349,6 +396,7 @@ const api = {
         request(`cabinet/subscription/renewal-options${forSub(subscriptionId)}`),
     renew: (periodDays, subscriptionId) =>
         request(`cabinet/subscription/renew${forSub(subscriptionId)}`, {
+            purchase: true,
             method: "POST",
             body: { period_days: periodDays },
         }),

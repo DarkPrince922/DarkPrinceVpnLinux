@@ -12,6 +12,7 @@
 //! администратора целиком, здесь права спрашивает движок через polkit ровно
 //! на те команды, которым они нужны. Поэтому команды перезапуска нет.
 
+mod subscription_cache;
 mod update;
 
 use std::collections::HashMap;
@@ -29,7 +30,7 @@ use tauri::{Emitter, Manager, State as TauriState, WindowEvent};
 
 struct App {
     vpn: Arc<Mutex<Vpn>>,
-    servers: Mutex<Vec<Server>>,
+    servers: Mutex<ServerList>,
     /// Нужен при выходе: по этим путям добиваем свои процессы.
     core_dir: PathBuf,
     /// Сюда временное ядро для замера задержки кладёт свой конфиг.
@@ -42,6 +43,7 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Serialize)]
 struct ServerView {
+    key: String,
     index: usize,
     name: String,
     /// Части подписи: протокол, шифрование, транспорт. Интерфейс рисует
@@ -88,15 +90,10 @@ struct Response {
 
 #[derive(Serialize)]
 struct SubscriptionView {
+    revision: u64,
     servers: Vec<ServerView>,
-    /// Серверы взяты из сохранённой копии: панель сейчас не ответила.
     cached: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-struct CachedSubscription {
-    url: String,
-    body: String,
+    saved_at: u64,
 }
 
 fn subscription_cache_path(app_handle: &tauri::AppHandle) -> Option<PathBuf> {
@@ -104,85 +101,184 @@ fn subscription_cache_path(app_handle: &tauri::AppHandle) -> Option<PathBuf> {
     Some(app_handle.path().app_data_dir().ok()?.join("subscription-cache.json"))
 }
 
-/// Загружает подписку и запоминает список серверов.
-///
-/// Удачный ответ сохраняется на диск. Если в следующий раз панель не
-/// ответит — технические работы, упал сервер, — серверы берутся из этой
-/// копии: узлы при этом живут сами по себе, и VPN продолжает работать.
-/// Копия привязана к адресу подписки: чужую подставлять нельзя.
+#[derive(Default)]
+struct ServerList {
+    request: u64,
+    revision: u64,
+    source: Option<(String, String)>,
+    items: Vec<Server>,
+}
+
+#[tauri::command]
+fn clear_subscription(app: TauriState<'_, App>, app_handle: tauri::AppHandle) -> Result<(), String> {
+    let mut list = app.servers.lock().unwrap();
+    list.request += 1;
+    list.revision += 1;
+    list.items.clear();
+    list.source = None;
+    if let Some(path) = subscription_cache_path(&app_handle) {
+        if let Err(error) = std::fs::remove_file(path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err("Не удалось удалить копию подписки".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+impl ServerList {
+    // Обновление того же списка не должно блокировать connect, пока идёт HTTP.
+    fn begin(&mut self, owner: &str, url: &str) -> u64 {
+        self.request += 1;
+        if !matches!(&self.source, Some((o, u)) if o == owner && u == url) {
+            self.revision += 1;
+            self.items.clear();
+            self.source = Some((owner.into(), url.into()));
+        }
+        self.request
+    }
+
+    fn install(&mut self, servers: Vec<Server>, saved_at: u64, cached: bool) -> SubscriptionView {
+        let view = servers
+            .iter()
+            .enumerate()
+            .map(|(index, server)| ServerView {
+                key: serde_json::json!([server.name, server.address, server.port, server.network,
+                    server.protocol, server.security]).to_string(),
+                index,
+                name: server.name.clone(),
+                transport: server.transport_parts(),
+                description: server.description.clone(),
+            })
+            .collect();
+        self.revision += 1;
+        self.items = servers;
+        SubscriptionView { servers: view, cached, saved_at, revision: self.revision }
+    }
+
+    fn restore(&mut self, path: Option<&std::path::Path>, owner: &str, url: &str) -> Option<SubscriptionView> {
+        let copy = subscription_cache::get(path?, owner, url)?;
+        let servers = dp_engine::subscription::parse(&copy.body);
+        if servers.is_empty() {
+            return None;
+        }
+        Some(self.install(servers, copy.saved_at, true))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn restored_servers_stay_connectable_during_refresh() {
+    let path = std::env::temp_dir().join(format!(
+        "dp-restore-{}-{}", std::process::id(), subscription_cache::now()
+    ));
+    let copy = subscription_cache::Entry {
+        owner: "account".into(),
+        url: "one".into(),
+        body: r#"[{"remarks":"Local","outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"demo.invalid","port":443}]}}]}]"#.into(),
+        saved_at: 42,
+    };
+    subscription_cache::update(&path, "account", "one", Some(copy)).unwrap();
+    let mut list = ServerList::default();
+    list.begin("account", "one");
+    let view = list.restore(Some(&path), "account", "one").unwrap();
+    assert!(view.cached);
+    assert_eq!(view.saved_at, 42);
+    let request = list.begin("account", "one");
+    assert_eq!(list.revision, view.revision);
+    assert_eq!(list.items[0].address, "demo.invalid");
+    assert_ne!(list.begin("account", "two"), request);
+    assert_ne!(list.revision, view.revision);
+    assert!(list.items.is_empty());
+    assert!(list.restore(Some(&path), "account", "two").is_none());
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Только диск. Сразу устанавливаем профили и в движке, чтобы работало подключение.
+#[tauri::command]
+async fn restore_subscription(
+    owner: String,
+    url: String,
+    app: TauriState<'_, App>,
+    app_handle: tauri::AppHandle,
+) -> Result<Option<SubscriptionView>, String> {
+    let path = subscription_cache_path(&app_handle);
+    let mut list = app.servers.lock().unwrap();
+    list.begin(&owner, &url);
+    Ok(list.restore(path.as_deref(), &owner, &url))
+}
+
+enum LoadError {
+    Temporary(String),
+    Denied(String),
+}
+
 #[tauri::command]
 async fn load_subscription(
+    owner: String,
     url: String,
     hwid: String,
     app: TauriState<'_, App>,
     app_handle: tauri::AppHandle,
 ) -> Result<SubscriptionView, String> {
+    let request = app.servers.lock().unwrap().begin(&owner, &url);
     let cache = subscription_cache_path(&app_handle);
-    let fresh = match fetch_subscription(&url, &hwid).await {
-        Ok(text) if !dp_engine::subscription::parse(&text).is_empty() => Ok(text),
-        Ok(_) => Err("подписка пуста или в незнакомом формате".to_string()),
-        Err(error) => Err(error),
-    };
-    let (text, cached) = match fresh {
-        Ok(text) => {
-            if let Some(path) = &cache {
-                let copy = CachedSubscription { url: url.clone(), body: text.clone() };
-                if let Ok(json) = serde_json::to_string(&copy) {
-                    std::fs::write(path, json).ok();
-                }
-            }
-            (text, false)
+    let fresh = fetch_subscription(&url, &hwid).await.and_then(|body| {
+        let servers = dp_engine::subscription::parse(&body);
+        if servers.is_empty() {
+            Err(LoadError::Temporary("подписка пуста или в незнакомом формате".into()))
+        } else {
+            Ok((body, servers))
         }
-        Err(error) => {
-            let saved = cache
-                .and_then(|path| std::fs::read_to_string(path).ok())
-                .and_then(|json| serde_json::from_str::<CachedSubscription>(&json).ok())
-                .filter(|copy| copy.url == url);
-            match saved {
-                Some(copy) => {
-                    dp_engine::sys::log(&format!("подписка не загрузилась ({error}) — беру сохранённую"));
-                    (copy.body, true)
-                }
-                None => return Err(error),
-            }
-        }
-    };
-    let servers = dp_engine::subscription::parse(&text);
-    if servers.is_empty() {
-        return Err("подписка пуста или в незнакомом формате".into());
+    });
+    let mut list = app.servers.lock().unwrap();
+    if request != list.request {
+        return Err("Загрузка отменена".into());
     }
-    let view = servers
-        .iter()
-        .enumerate()
-        .map(|(index, server)| ServerView {
-            index,
-            name: server.name.clone(),
-            transport: server.transport_parts(),
-            description: server.description.clone(),
-        })
-        .collect();
-    *app.servers.lock().unwrap() = servers;
-    Ok(SubscriptionView { servers: view, cached })
+    let save = |entry| {
+        if let Some(path) = &cache {
+            if subscription_cache::update(path, &owner, &url, entry).is_err() {
+                dp_engine::sys::log("Не удалось обновить сохранённую подписку");
+            }
+        }
+    };
+    match fresh {
+        Ok((body, servers)) => {
+            let saved_at = subscription_cache::now();
+            save(Some(subscription_cache::Entry {
+                owner: owner.clone(), url: url.clone(), body, saved_at,
+            }));
+            Ok(list.install(servers, saved_at, false))
+        }
+        Err(LoadError::Denied(error)) => {
+            list.revision += 1;
+            list.items.clear();
+            save(None);
+            Err(error)
+        }
+        Err(LoadError::Temporary(error)) => {
+            list.restore(cache.as_deref(), &owner, &url).ok_or(error)
+        }
+    }
 }
 
 /// Подключение. Работа долгая и блокирующая — уводим её с потока окна,
 /// иначе интерфейс перестанет перерисовываться.
 #[tauri::command]
-async fn connect(index: usize, tun: bool, app: TauriState<'_, App>) -> Result<(), String> {
-    let server = {
-        let servers = app.servers.lock().unwrap();
-        servers.get(index).cloned().ok_or("сервер не выбран")?
+async fn connect(index: usize, revision: u64, tun: bool, app: TauriState<'_, App>) -> Result<(), String> {
+    let (server, bypass) = {
+        let list = app.servers.lock().unwrap();
+        if list.revision != revision {
+            return Err("Список серверов изменился. Выберите сервер заново.".into());
+        }
+        let server = list.items.get(index).cloned().ok_or("сервер не выбран")?;
+        let bypass = list.items.iter()
+            .flat_map(|item| std::iter::once(item.address.clone()).chain(item.addresses.iter().cloned()))
+            .filter(|address| !address.is_empty())
+            .collect::<Vec<_>>();
+        (server, bypass)
     };
     let mode = if tun { Mode::Tun } else { Mode::Proxy };
-    // адреса всех узлов — мимо туннеля, чтобы пинг до них был настоящим
-    let bypass: Vec<String> = app
-        .servers
-        .lock()
-        .unwrap()
-        .iter()
-        .flat_map(|item| std::iter::once(item.address.clone()).chain(item.addresses.iter().cloned()))
-        .filter(|address| !address.is_empty())
-        .collect();
     let vpn = Arc::clone(&app.vpn);
     match tauri::async_runtime::spawn_blocking(move || {
         let mut vpn = vpn.lock().unwrap();
@@ -269,7 +365,7 @@ fn measure(address: &str, port: u16) -> i64 {
 /// их меряем через само ядро, см. `dp_engine::real_delay`.
 #[tauri::command]
 async fn ping_servers(app: TauriState<'_, App>) -> Result<Vec<i64>, String> {
-    let targets: Vec<Server> = app.servers.lock().unwrap().clone();
+    let targets: Vec<Server> = app.servers.lock().unwrap().items.clone();
     let core_dir = app.core_dir.clone();
     let work_dir = app.data_dir.join("ping");
 
@@ -423,7 +519,7 @@ async fn http(request: Request) -> Result<Response, String> {
 ///   вместо конфига Xray приходит совсем другое, и разбирать нечего;
 /// * по `x-hwid` и соседям панель ведёт учёт устройств. Без них компьютер не
 ///   появится в списке устройств кабинета, а лимит тарифа не сработает.
-async fn fetch_subscription(url: &str, hwid: &str) -> Result<String, String> {
+async fn fetch_subscription(url: &str, hwid: &str) -> Result<String, LoadError> {
     let mut headers = HashMap::new();
     headers.insert("User-Agent".to_string(), "v2rayNG/1.10.7".to_string());
     headers.insert("Accept".to_string(), "text/plain".to_string());
@@ -439,9 +535,13 @@ async fn fetch_subscription(url: &str, hwid: &str) -> Result<String, String> {
         body: None,
         timeout_ms: None,
     })
-    .await?;
+    .await.map_err(LoadError::Temporary)?;
     if !(200..300).contains(&response.status) {
-        return Err(format!("сервер подписки ответил {}", response.status));
+        let error = format!("сервер подписки ответил {}", response.status);
+        return Err(match response.status {
+            401 | 403 | 404 | 410 => LoadError::Denied(error),
+            _ => LoadError::Temporary(error),
+        });
     }
     Ok(response.body)
 }
@@ -575,7 +675,7 @@ fn main() {
             watch_network(Arc::clone(&vpn));
             app.manage(App {
                 vpn,
-                servers: Mutex::new(Vec::new()),
+                servers: Mutex::new(ServerList::default()),
                 core_dir,
                 data_dir,
             });
@@ -637,7 +737,9 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            restore_subscription,
             load_subscription,
+            clear_subscription,
             connect,
             probe,
             disconnect,
